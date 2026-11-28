@@ -154,13 +154,13 @@ jobs:
               g_config.output_method = kOutputMethod_SDLSoftware;
             fprintf(stderr, "[H36S] loading assets\\n");''', 'startup configuration')
           replace('  LoadAssets();', '  LoadAssets();\n  fprintf(stderr, "[H36S] assets loaded\\n");', 'asset checkpoint')
-          replace('  if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {', '''  fprintf(stderr, "[H36S] initializing SDL video and controllers\n");
+          replace('  if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {', '''  fprintf(stderr, "[H36S] initializing SDL video and controllers\\n");
             if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {''', 'separate audio init')
-          replace('  bool custom_size =', '''  fprintf(stderr, "[H36S] SDL video driver=%s\n", SDL_GetCurrentVideoDriver());
+          replace('  bool custom_size =', '''  fprintf(stderr, "[H36S] SDL video driver=%s\\n", SDL_GetCurrentVideoDriver());
             bool custom_size =''', 'video checkpoint')
-          replace('  SDL_Window *window = SDL_CreateWindow', '''  fprintf(stderr, "[H36S] creating window %dx%d flags=0x%x\n", window_width, window_height, (unsigned)g_win_flags);
+          replace('  SDL_Window *window = SDL_CreateWindow', '''  fprintf(stderr, "[H36S] creating window %dx%d flags=0x%x\\n", window_width, window_height, (unsigned)g_win_flags);
             SDL_Window *window = SDL_CreateWindow''', 'window checkpoint')
-          replace('  if (!g_renderer_funcs.Initialize(window))', '''  fprintf(stderr, "[H36S] initializing renderer (output=%d)\n", g_config.output_method);
+          replace('  if (!g_renderer_funcs.Initialize(window))', '''  fprintf(stderr, "[H36S] initializing renderer (output=%d)\\n", g_config.output_method);
             if (!g_renderer_funcs.Initialize(window))''', 'renderer checkpoint')
           replace('  bool enable_audio = true;\n  if (enable_audio) {', '''  if (g_config.enable_audio && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
               fprintf(stderr, "[H36S] audio init failed: %s\\n", SDL_GetError());
