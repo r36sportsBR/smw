@@ -39,6 +39,10 @@ jobs:
           repository: dehalbuq/smw
           ref: ac5cb7ff8b68bc1749bd419984654911000e7dc9
           persist-credentials: false
+          set-safe-directory: true
+      - name: Trust the checkout for Git commands in the container
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Apply existing release overlays and H36S patch
         shell: bash
         run: |
