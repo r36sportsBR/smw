@@ -1,4 +1,4 @@
-name: SMW H36S Knulli ARM64 Bilinear
+name: SMW H36S Remaster Lite V03
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         options: [O1, O2]
         default: O1
   push:
-    branches: [main]
+    branches: [feature/h36s-remastered-lite]
     paths:
       - '.github/workflows/smw-h36s-build.yml'
 
@@ -220,6 +220,112 @@ jobs:
           grep -F 'SDL_ScaleModeLinear' src/main.c
           grep -F 'h36s_frame_ready && !g_snes->disableRender' src/main.c
           git diff -- src/main.c src/config.c src/config.h > build-logs/source.diff
+      - name: Add lightweight native artwork selection and FPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > src/remaster_perf.h <<'PERFH'
+          #ifndef REMASTER_PERF_H
+          #define REMASTER_PERF_H
+          #include <SDL.h>
+          void PerfTick(void);
+          void PerfRenderBegin(void);
+          void PerfDraw(SDL_Renderer *r,int w,int h);
+          void PerfPresented(void);
+          #endif
+          PERFH
+          cat > src/remaster_perf.c <<'PERFC'
+          #include "remaster_perf.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          static Uint64 hz,start,display_start,previous,interval_sum,interval_max,slow,intervals;
+          static unsigned frames,ticks,display_frames,shown,draws;
+          static Uint64 render_begin,render_sum;
+          static int active=-1;
+          static const unsigned short glyph[13]={0x7b6f,0x2492,0x73e7,0x73cf,0x5bc9,0x79cf,0x79ef,0x7249,0x7bef,0x7bcf,0x79e4,0x7be4,0x79cf};
+          static bool enabled(void) {
+            if(active<0) {const char *s=getenv("SMW_FPS");active=(!s||strcmp(s,"0"))!=0;}
+            return active!=0;
+          }
+          void PerfTick(void) { if(enabled()) ticks++; }
+          void PerfRenderBegin(void) { if(enabled()) render_begin=SDL_GetPerformanceCounter(); }
+          void PerfDraw(SDL_Renderer *r,int w,int h) {
+            if(!enabled()||w<80||h<30)return;
+            unsigned n=shown>999?999:shown;
+            unsigned seq[]={10,11,12,n/100,(n/10)%10,n%10};
+            const int s=2, boxw=6*4*s+6, boxh=5*s+6;
+            SDL_Rect box={w-boxw-4,4,boxw,boxh};
+            SDL_SetRenderDrawColor(r,12,16,20,255); SDL_RenderFillRect(r,&box);
+            SDL_SetRenderDrawColor(r,shown>=57?110:255,shown>=57?245:190,130,255);
+            static SDL_Rect dots[90]; static int count, oldw=-1; static unsigned oldn=~0u;
+            if(oldn!=n || oldw!=w) {
+              oldn=n; oldw=w; count=0;
+              for(unsigned k=0;k<6;k++) for(int y=0;y<5;y++) for(int x=0;x<3;x++)
+                if(glyph[seq[k]]&(1u<<(14-y*3-x))) dots[count++]=(SDL_Rect){box.x+3+(int)k*4*s+x*s,box.y+3+y*s,s,s};
+            }
+            SDL_RenderFillRects(r,dots,count);
+          }
+          void PerfPresented(void) {
+            if(!enabled())return;
+            Uint64 now=SDL_GetPerformanceCounter();
+            if(!hz) hz=SDL_GetPerformanceFrequency();
+            if(!hz)return;
+            if(!start) { start=display_start=previous=now; ticks=0; return; }
+            Uint64 dt=now-previous; previous=now;
+            frames++;display_frames++;intervals++;interval_sum+=dt;
+            if(dt>interval_max)interval_max=dt;
+            if(dt>hz/50)slow++;
+            if(render_begin && now>=render_begin){render_sum+=now-render_begin;draws++;}
+            if(now-display_start>=hz) {
+              shown=(unsigned)((display_frames*hz+(now-display_start)/2)/(now-display_start));
+              display_start=now;display_frames=0;
+            }
+            if(now-start>=5*hz) {
+              double sec=(double)(now-start)/hz;
+              fprintf(stderr,"[PERF] fps=%.2f logic_hz=%.2f avg_frame_ms=%.2f max_frame_ms=%.2f over20ms=%llu/%llu draw_ms=%.2f scale=1\n",
+                frames/sec,ticks/sec,intervals?1000.0*interval_sum/hz/intervals:0,
+                1000.0*interval_max/hz,(unsigned long long)slow,(unsigned long long)intervals,
+                draws?1000.0*render_sum/hz/draws:0);
+              fflush(stderr);start=now;frames=ticks=draws=0;interval_sum=interval_max=slow=intervals=render_sum=0;
+            }
+          }
+          PERFC
+          cat > /tmp/perf_patch.py <<'PERFPY'
+          from pathlib import Path
+          p=Path('src/main.c')
+          s=p.read_text()
+          def one(a,b):
+              global s
+              if s.count(a)!=1: raise SystemExit('FPS anchor: '+repr(a))
+              s=s.replace(a,b,1)
+          one('#include "snes/ppu.h"','#include "snes/ppu.h"\n#include "remaster_perf.h"')
+          one('static void DrawPpuFrameWithPerf(void) {','static void DrawPpuFrameWithPerf(void) {\n  PerfRenderBegin();')
+          one('  SDL_RenderPresent(g_renderer); // vsyncs to 60 FPS?', '  PerfDraw(g_renderer,sw,sh);\n  SDL_RenderPresent(g_renderer);\n  PerfPresented();')
+          one('      h36s_frame_ready = true;', '      h36s_frame_ready = true;\n      PerfTick();')
+          p.write_text(s)
+          PERFPY
+          python3 /tmp/perf_patch.py
+          cat > /tmp/lite_patch.py <<'LITEPY'
+          from pathlib import Path
+          p=Path('src/main.c')
+          s=p.read_text()
+          old='  for (int i = 0; i < 2 && data == NULL; i++)'
+          new='''  const char *lite=getenv("SMW_NATIVE_ART");
+            if (lite && strcmp(lite,"1")==0) {
+              data=ReadWholeFile("remaster/smw_assets_lite.dat",&length);
+              if (data && !VerifyAssetsFile(data,length)) {
+                free(data); data=NULL; length=0;
+                fprintf(stderr,"[LITE] invalid private artwork file; original fallback\\n");
+              }
+              fprintf(stderr,"[LITE] %s\\n",data?"private native artwork selected":"original fallback");
+            }
+            for (int i = 0; i < 2 && data == NULL; i++)'''
+          if s.count(old)!=1: raise SystemExit("Native assets anchor mismatch")
+          p.write_text(s.replace(old,new,1))
+          LITEPY
+          python3 /tmp/lite_patch.py
+          git diff -- src/main.c > build-logs/lite.diff
       - name: Verify aspect geometry and SDL2 texture scale API
         shell: bash
         run: |
@@ -266,7 +372,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cat > dist/smw-h36s/smw-default.ini <<'CONFH36S'
+          cat > dist/smw-h36s-remaster-lite/smw-default.ini <<'CONFH36S'
           [General]
           Autosave = 0
           DisableFrameDelay = 0
@@ -296,80 +402,88 @@ jobs:
           EnableGamepad2 = false
           Controls = DpadUp, DpadDown, DpadLeft, DpadRight, Back, Start, B, A, Y, X, Lb, Rb
           CONFH36S
-          cat > 'dist/SMW H36S.sh' <<'LAUNCHH36S'
+          cat > 'dist/SMW H36S Lite.sh' <<'LAUNCHH36S'
           #!/bin/sh
-          # Offline launcher; keep Knulli SDL2, EGL and audio defaults.
-          set -u
           ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
-          cd "$ROOT/smw-h36s" || exit 1
-          LOG="$PWD/smw-h36s.log"
-          if [ "${SMW_H36S_SOFTWARE:-}" = 1 ]; then
-            LOG="$PWD/smw-h36s-software.log"
-          fi
+          MODE=${SMW_REMASTER_MODE:-lite}
+          LOG="/userdata/system/smw-remaster-lite-$MODE.txt"
+          if ! ( : > "$LOG" ) 2>/dev/null; then LOG="$ROOT/smw-remaster-lite-$MODE.txt"; fi
           exec >> "$LOG" 2>&1
-          printf '\n[H36S] launcher started (software=%s)\n' "${SMW_H36S_SOFTWARE:-0}"
-          printf '[H36S] %s\n' "$(date)"
-          [ "$(uname -m)" = aarch64 ] || { echo 'Expected ARM64'; exit 2; }
-          [ -s smw_assets.dat ] || { echo 'Missing smw_assets.dat (extract legally owned game assets on PC)'; exit 3; }
-          [ -x ./smw ] || { echo 'Missing executable or executable permission'; exit 4; }
-          mkdir -p saves playthrough || exit 5
-          [ -f smw.ini ] || cp smw-default.ini smw.ini || exit 6
-          # Disable R36S-specific raw button guesses. SDL GameController mapping remains active.
-          export SMW_R36S_SELECT_BUTTON="${SMW_R36S_SELECT_BUTTON:--1}"
-          export SMW_R36S_START_BUTTON="${SMW_R36S_START_BUTTON:--1}"
-          export SMW_R36S_VD1_PIPE_FIX=0
-          # Inherit Knulli video/audio variables rather than forcing KMSDRM or a different sink.
-          exec ./smw --config smw.ini
+          echo "=== SMW Remaster Lite: $MODE ==="
+          date
+          uname -a
+          cd "$ROOT/smw-h36s-remaster-lite" || exit 2
+          [ -x ./smw ] || { echo 'Missing smw executable'; exit 3; }
+          [ -s ./smw_assets.dat ] || { echo 'Copy your smw_assets.dat here'; exit 4; }
+          [ -s remaster/smw_assets_lite.dat ] || echo 'No native artwork; original fallback'
+          CONF=smw-default.ini
+          [ -f "$CONF" ] || exit 5
+          mkdir -p saves playthrough
+          if command -v timeout >/dev/null 2>&1 && [ -x /lib/ld-linux-aarch64.so.1 ]; then
+            timeout 5 /lib/ld-linux-aarch64.so.1 --list ./smw || exit 6
+          fi
+          export SMW_R36S_SELECT_BUTTON=-1 SMW_R36S_START_BUTTON=-1 SMW_R36S_VD1_PIPE_FIX=0 SMW_FPS=1 SMW_NATIVE_ART=1
+          case "$MODE" in
+            original) export SMW_NATIVE_ART=0;;
+            lite) ;;
+            *) exit 7;;
+          esac
+          unset SMW_H36S_SOFTWARE
+          echo 'Starting game; 12 hour safety limit; metrics every 5 seconds'
+          if command -v timeout >/dev/null 2>&1; then
+            if timeout --help 2>&1 | grep -q -- '-k'; then
+              timeout -k 3 43200 ./smw --config "$CONF"
+            else
+              timeout 43200 ./smw --config "$CONF"
+            fi
+          else
+            ./smw --config "$CONF"
+          fi
+          rc=$?
+          echo "SMW_EXIT=$rc"
+          exit "$rc"
           LAUNCHH36S
-          cat > 'dist/SMW H36S Software.sh' <<'SOFTWAREH36S'
+          cat > 'dist/SMW H36S Lite Original.sh' <<'BASELINE'
           #!/bin/sh
-          export SMW_H36S_SOFTWARE=1
-          exec "$(dirname -- "$0")/SMW H36S.sh" "$@"
-          SOFTWAREH36S
+          export SMW_REMASTER_MODE=original
+          exec "$(dirname -- "$0")/SMW H36S Lite.sh" "$@"
+          BASELINE
           cat > dist/LEIA-ME.txt <<'READMEH36S'
-          SMW H36S / KNULLI - PRIMEIRO BUILD EXPERIMENTAL
-          Base: dehalbuq/smw ac5cb7ff8b68bc1749bd419984654911000e7dc9.
-          Motor nativo 60 Hz, PPU 256x224, SDL2 do sistema, aspecto 4:3, filtro bilinear.
-          Nenhum driver, EGL, SDL2 ou libc da firmware e substituido. Nenhum acesso a internet no H36S.
-          1. Extraia o artefato ZIP em SHARE/roms/ports/.
-          2. Coloque smw_assets.dat de uma copia legal em smw-h36s/.
-             Gere o arquivo no PC conforme README do projeto original (assets/restool.py).
-          3. Atualize a lista e abra SMW H36S no menu Ports.
-          4. Em caso de tela preta ou travamento, abra SMW H36S Software no menu Ports.
-             Esse launcher usa o renderizador SDL por software com o mesmo smw.ini e saves.
-             Logs: smw-h36s/smw-h36s.log e smw-h36s/smw-h36s-software.log.
-          5. SELECT + START deve abrir o menu se o SDL mapear os botoes corretamente.
-             A numeracao de botoes do R36S foi desativada; mapeamento H36S ainda nao validado.
-          6. VSync=0 evita espera dupla no primeiro teste. Se houver tearing, teste VSync=1.
-          7. OutputMethod=SDL-Software pode ser usado se a GPU falhar. Aceleracao e preferida.
-          8. PixelPerfect=0 e LinearFiltering=1 mantem aspecto 4:3 e filtro bilinear.
-          A tela e detectada em tempo de execucao. Se nao for 4:3, havera barras para evitar distorcao adicional.
-          O volume/balanco do sistema nao e alterado. O jogo usa a saida SDL2 nativa.
-          Backups: preserve saves/, smw.ini e smw_assets.dat ao atualizar.
-          Nao inclui ROM nem assets comerciais. Nao homologado no H36S.
+          SMW H36S REMASTER LITE V03
+          Extraia em SHARE/roms/ports/. Preserva V01/V02.
+          Copie seu smw_assets.dat para smw-h36s-remaster-lite/.
+          Copie seu pack privado smw_assets_lite.dat para smw-h36s-remaster-lite/remaster/.
+          Modo Lite: seleciona arte nativa uma vez ao carregar; sem PPU modificada ou lookup por pixel.
+          Modo Original: usa os assets originais, mesmo executavel e FPS.
+          Framebuffer 256x224, SDL2/GLES2 bilinear 640x480.
+          Logs SHARE/system/smw-remaster-lite-lite.txt e smw-remaster-lite-original.txt.
+          Teste mesma fase em ambos. SELECT+START se mapeado. Sem limite de 25 segundos.
+          Nao inclui assets comerciais. Nao homologado fisicamente.
           READMEH36S
-          chmod 755 'dist/SMW H36S.sh' 'dist/SMW H36S Software.sh' dist/smw-h36s/smw
-          sh -n 'dist/SMW H36S Software.sh' 
-          sh -n 'dist/SMW H36S.sh'
-          file dist/smw-h36s/smw | tee build-logs/elf.txt
-          readelf -W -h -l -d -V dist/smw-h36s/smw >> build-logs/elf.txt
-          readelf -h dist/smw-h36s/smw | grep -q AArch64
-          readelf -d dist/smw-h36s/smw | grep -q 'libSDL2-2.0.so.0'
-          (cd dist && zip -qr ../SMW-H36S-KNULLI.zip .)
-          unzip -t SMW-H36S-KNULLI.zip
-          sha256sum SMW-H36S-KNULLI.zip > SHA256SUMS.txt
+          mkdir -p dist/smw-h36s-remaster-lite/remaster
+          printf '%s\n' 'Coloque smw_assets_lite.dat aqui.' > dist/smw-h36s-remaster-lite/remaster/LEIA-ME.txt
+          chmod 755 dist/*.sh dist/smw-h36s-remaster-lite/smw
+          sh -n 'dist/SMW H36S Lite Original.sh'
+          sh -n 'dist/SMW H36S Lite.sh'
+          file dist/smw-h36s-remaster-lite/smw | tee build-logs/elf.txt
+          readelf -W -h -l -d -V dist/smw-h36s-remaster-lite/smw >> build-logs/elf.txt
+          readelf -h dist/smw-h36s-remaster-lite/smw | grep -q AArch64
+          readelf -d dist/smw-h36s-remaster-lite/smw | grep -q 'libSDL2-2.0.so.0'
+          (cd dist && zip -qr ../SMW-H36S-REMASTER-LITE.zip .)
+          unzip -t SMW-H36S-REMASTER-LITE.zip
+          sha256sum SMW-H36S-REMASTER-LITE.zip > SHA256SUMS.txt
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: SMW-H36S-KNULLI-${{ env.H36S_OPT }}
+          name: SMW-H36S-REMASTER-LITE-${{ env.H36S_OPT }}
           path: |
-            SMW-H36S-KNULLI.zip
+            SMW-H36S-REMASTER-LITE.zip
             SHA256SUMS.txt
           if-no-files-found: error
       - name: Upload logs and source diff
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SMW-H36S-build-logs-${{ env.H36S_OPT }}
+          name: SMW-H36S-lite-logs-${{ env.H36S_OPT }}
           path: build-logs/
           if-no-files-found: warn
