@@ -236,6 +236,7 @@ jobs:
           PERFH
           cat > src/remaster_perf.c <<'PERFC'
           #include "remaster_perf.h"
+          #include <stdbool.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
@@ -364,10 +365,10 @@ jobs:
           case "$H36S_OPT" in O1|O2) ;; *) exit 2;; esac
           OPT="-$H36S_OPT -g0 -DR36S_RELEASE=1 -fno-lto -fno-strict-aliasing -fwrapv -fno-omit-frame-pointer -fno-optimize-sibling-calls -fstack-protector-strong -mcpu=cortex-a53 -mtune=cortex-a53 -DSYSTEM_VOLUME_MIXER_AVAILABLE=0 -I. $(sdl2-config --cflags)"
           make -j4 smw CC=gcc CFLAGS="$OPT" LDFLAGS='-no-pie -Wl,--build-id=sha1' 2>&1 | tee build-logs/compile.log
-          mkdir -p dist/smw-h36s
-          cp smw dist/smw-h36s/smw
-          strip --strip-unneeded dist/smw-h36s/smw
-          cp LICENSE.txt dist/smw-h36s/LICENSE.txt
+          mkdir -p dist/smw-h36s-remaster-lite
+          cp smw dist/smw-h36s-remaster-lite/smw
+          strip --strip-unneeded dist/smw-h36s-remaster-lite/smw
+          cp LICENSE.txt dist/smw-h36s-remaster-lite/LICENSE.txt
       - name: Create offline port package
         shell: bash
         run: |
