@@ -1,0 +1,310 @@
+name: SMW H36S Knulli ARM64 Bilinear
+
+on:
+  workflow_dispatch:
+    inputs:
+      optimization:
+        description: 'O1 (safe baseline) or O2 (experimental comparison)'
+        type: choice
+        options: [O1, O2]
+        default: O1
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/smw-h36s-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    container:
+      image: debian:bookworm
+    env:
+      R36S_RELEASE_BUILD: '1'
+      H36S_OPT: ${{ inputs.optimization || 'O1' }}
+    steps:
+      - name: Install native ARM64 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc make binutils file python3 libsdl2-dev libgles2-mesa-dev libegl1-mesa-dev ca-certificates git zip unzip
+      - name: Checkout pinned SMW release
+        uses: actions/checkout@v4
+        with:
+          repository: dehalbuq/smw
+          ref: ac5cb7ff8b68bc1749bd419984654911000e7dc9
+          persist-credentials: false
+      - name: Apply existing release overlays and H36S patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          exec > >(tee build-logs/patch.log) 2>&1
+          git rev-parse HEAD
+          python3 tools/apply_overlay.py .
+          python3 tools/apply_perf_overlay.py .
+          python3 tools/apply_safe_render.py .
+          cat > /tmp/patch_h36s.py <<'PYH36S'
+          #!/usr/bin/env python3
+          """Apply after the three pinned R36S overlays. Stop on unexpected source."""
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+          p = root / 'src/main.c'
+          s = p.read_text(encoding='utf-8')
+          def replace(old, new, label):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit(f'H36S {label}: expected one anchor, found {s.count(old)}')
+              s = s.replace(old, new, 1)
+
+          replace('  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");',
+                  '  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, g_config.linear_filtering ? "linear" : "nearest");', 'filter hint')
+          replace('''  SDL_Renderer *renderer = SDL_CreateRenderer(g_window, -1,
+                                                        g_config.output_method == kOutputMethod_SDLSoftware ? SDL_RENDERER_SOFTWARE :
+                                                        SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);''', '''  Uint32 h36s_flags = g_config.output_method == kOutputMethod_SDLSoftware ? SDL_RENDERER_SOFTWARE :
+                                 SDL_RENDERER_ACCELERATED | (r36s_vsync ? SDL_RENDERER_PRESENTVSYNC : 0);
+            SDL_Renderer *renderer = SDL_CreateRenderer(g_window, -1, h36s_flags);
+            if (!renderer && (h36s_flags & SDL_RENDERER_ACCELERATED)) {
+              fprintf(stderr, "[H36S] accelerated renderer unavailable: %s\\n", SDL_GetError());
+              renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+            }''', 'renderer flags')
+          replace('  /* Never use bilinear texture filtering on integer pixel art. */',
+                  '  /* H36S: texture scale mode is selected explicitly below. */', 'old filter policy')
+          replace('''  /* Optional background decoded exactly once; no SDL_image dependency. */''', '''  SDL_ScaleMode h36s_filter = g_config.linear_filtering ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
+            if (SDL_SetTextureScaleMode(g_texture, h36s_filter) != 0) {
+              fprintf(stderr, "[H36S] texture filtering failed: %s\\n", SDL_GetError());
+              return false;
+            }
+            SDL_ScaleMode h36s_actual_filter;
+            if (SDL_GetTextureScaleMode(g_texture, &h36s_actual_filter) != 0 || h36s_actual_filter != h36s_filter) {
+              fprintf(stderr, "[H36S] requested texture filtering was not accepted\\n");
+              return false;
+            }
+            int h36s_w = 0, h36s_h = 0;
+            SDL_GetRendererOutputSize(renderer, &h36s_w, &h36s_h);
+            fprintf(stderr, "[H36S] video=%s renderer=%s output=%dx%d filter=%s flags=0x%x\\n",
+                    SDL_GetCurrentVideoDriver(), renderer_info.name, h36s_w, h36s_h,
+                    g_config.linear_filtering ? "bilinear" : "nearest", (unsigned)renderer_info.flags);
+            /* Optional background decoded exactly once; no SDL_image dependency. */''', 'texture filter')
+          # The destination rectangle is already corrected to 4:3 in the original overlay.
+          # Do not apply a second logical-size transform (the source has non-square pixels).
+          replace('''  if (!g_config.ignore_aspect_ratio && !r36s_pixel_perfect)
+              SDL_RenderSetLogicalSize(renderer, g_snes_width, g_snes_height);''',
+                  '  /* H36S: R36SFast_ContentRect handles aspect ratio in physical output pixels. */', 'single aspect transform')
+          replace('  int sw=0,sh=0; SDL_GetRendererOutputSize(g_renderer,&sw,&sh);', '''  int sw=0,sh=0;
+            if (SDL_GetRendererOutputSize(g_renderer,&sw,&sh) != 0 || sw <= 0 || sh <= 0)
+              SDL_GetWindowSize(g_window,&sw,&sh);''', 'output size')
+          replace('  SDL_Window *window = SDL_CreateWindow(kWindowTitle, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, window_width, window_height, g_win_flags);', '''  if (g_config.fullscreen == 1) {
+              SDL_DisplayMode mode;
+              if (SDL_GetCurrentDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
+                window_width = mode.w;
+                window_height = mode.h;
+              }
+            }
+            SDL_Window *window = SDL_CreateWindow(kWindowTitle, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, window_width, window_height, g_win_flags);''', 'native fullscreen')
+          # Keep fixed-step simulation; render once per new simulation tick, not duplicate frames.
+          start = '  Uint64 r36s_last_render = 0;'
+          end = '  while (running) {'
+          a = s.find(start)
+          b = s.find(end, a)
+          if a < 0 or b < a or s.count(start) != 1 or 'r36s_render_period' not in s[a:b]:
+              raise SystemExit('H36S frame limiter declarations changed upstream')
+          s = s[:a] + '\n' + s[b:]
+          replace('''    const Uint64 r36s_now = SDL_GetPerformanceCounter();
+              if (r36s_now >= r36s_next_logic_tick) {''', '''    bool h36s_frame_ready = false;
+              const Uint64 r36s_now = SDL_GetPerformanceCounter();
+              if (r36s_now >= r36s_next_logic_tick) {
+                h36s_frame_ready = true;''', 'tick marker')
+          replace('''    const Uint64 r36s_draw_now = SDL_GetPerformanceCounter();
+              if (!g_snes->disableRender &&
+                  (!r36s_render_period ||
+                   !r36s_last_render ||
+                   r36s_draw_now - r36s_last_render >= r36s_render_period)) {
+                // Re-presenting a 60 Hz game state does not invent new animation frames.
+                // It is still useful for lower-latency screen updates on fast displays.
+                DrawPpuFrameWithPerf();
+                r36s_last_render = SDL_GetPerformanceCounter();
+              } else {
+                // Yield when rendering is capped or turbo skipped this frame.
+                SDL_Delay(1);
+              }''', '''    if (h36s_frame_ready && !g_snes->disableRender) {
+                DrawPpuFrameWithPerf();
+              } else {
+                SDL_Delay(1);
+              }''', 'draw once per tick')
+          # Preserve 60 Hz scheduling across the pause/exit menu as well.
+          replace('''    if (R36SQuitMenu_IsOpen()) {
+                if (g_audio_device)''', '''    if (R36SQuitMenu_IsOpen()) {
+                r36s_next_logic_tick = SDL_GetPerformanceCounter();
+                if (g_audio_device)''', 'quit menu clock')
+          p.write_text(s, encoding='utf-8', newline='\n')
+          print('H36S: SDL2 native, 4:3, texture bilinear, one draw per simulation tick')
+
+          # The original exit menu validates raw IDs separately from main.c. Allow -1
+          # to disable the board-specific guesses in both paths, without touching SDL maps.
+          q = root / 'src/r36s_quit_menu.c'
+          menu = q.read_text(encoding='utf-8')
+          old = 'number >= 0 && number <= 255'
+          if menu.count(old) != 1:
+              raise SystemExit('H36S unexpected raw-button validator')
+          menu = menu.replace(old, 'number >= -1 && number <= 255', 1)
+          old = '    pressed = e->type == SDL_JOYBUTTONDOWN;'
+          new = '''    if (raw_button("SMW_R36S_SELECT_BUTTON", 12) < 0 &&
+                  raw_button("SMW_R36S_START_BUTTON", 13) < 0) return false;
+              pressed = e->type == SDL_JOYBUTTONDOWN;'''
+          if menu.count(old) != 1:
+              raise SystemExit('H36S unexpected raw-button event handler')
+          q.write_text(menu.replace(old, new, 1), encoding='utf-8', newline='\n')
+          PYH36S
+          python3 /tmp/patch_h36s.py .
+          grep -F 'SDL_ScaleModeLinear' src/main.c
+          grep -F 'h36s_frame_ready && !g_snes->disableRender' src/main.c
+          git diff -- src/main.c src/config.c src/config.h > build-logs/source.diff
+      - name: Verify aspect geometry and SDL2 texture scale API
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/test_h36s.c <<'C'
+          #include <SDL.h>
+          #include <assert.h>
+          #include "r36s_fast_video.h"
+          int main(void) {
+            R36SRect r;
+            assert(R36SFast_ParsePixelPerfect("0"));
+            R36SFast_ContentRect(640,480,256,224,&r);
+            assert(r.x==0 && r.y==0 && r.w==640 && r.h==480);
+            R36SFast_ContentRect(800,480,256,224,&r);
+            assert(r.x==80 && r.y==0 && r.w==640 && r.h==480);
+            assert(SDL_Init(SDL_INIT_VIDEO)==0);
+            SDL_Window *w=SDL_CreateWindow("test",0,0,64,48,0);
+            assert(w);
+            SDL_Renderer *renderer=SDL_CreateRenderer(w,-1,SDL_RENDERER_SOFTWARE);
+            assert(renderer);
+            SDL_Texture *t=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,256,224);
+            assert(t);
+            assert(SDL_SetTextureScaleMode(t,SDL_ScaleModeLinear)==0);
+            SDL_ScaleMode mode;
+            assert(SDL_GetTextureScaleMode(t,&mode)==0 && mode==SDL_ScaleModeLinear);
+            SDL_DestroyTexture(t); SDL_DestroyRenderer(renderer); SDL_DestroyWindow(w); SDL_Quit();
+            return 0;
+          }
+          C
+          gcc -Isrc $(sdl2-config --cflags) /tmp/test_h36s.c src/r36s_fast_video.c -o /tmp/test_h36s $(sdl2-config --libs)
+          SDL_VIDEODRIVER=dummy /tmp/test_h36s
+      - name: Build native Cortex-A53 binary (no proprietary assets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$H36S_OPT" in O1|O2) ;; *) exit 2;; esac
+          OPT="-$H36S_OPT -g0 -DR36S_RELEASE=1 -fno-lto -fno-strict-aliasing -fwrapv -fno-omit-frame-pointer -fno-optimize-sibling-calls -fstack-protector-strong -mcpu=cortex-a53 -mtune=cortex-a53 -DSYSTEM_VOLUME_MIXER_AVAILABLE=0 -I. $(sdl2-config --cflags)"
+          make -j4 smw CC=gcc CFLAGS="$OPT" LDFLAGS='-no-pie -Wl,--build-id=sha1' 2>&1 | tee build-logs/compile.log
+          mkdir -p dist/smw-h36s
+          cp smw dist/smw-h36s/smw
+          strip --strip-unneeded dist/smw-h36s/smw
+          cp LICENSE.txt dist/smw-h36s/LICENSE.txt
+      - name: Create offline port package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/smw-h36s/smw-default.ini <<'CONFH36S'
+          [General]
+          Autosave = 0
+          DisableFrameDelay = 0
+          SavePlaythrough = 0
+
+          [Graphics]
+          WindowSize = Auto
+          Fullscreen = 1
+          WindowScale = 1
+          NewRenderer = 1
+          IgnoreAspectRatio = 1
+          PixelPerfect = 0
+          VSync = 0
+          UseBackdrop = 0
+          NoSpriteLimits = 0
+          OutputMethod = SDL
+          LinearFiltering = 1
+
+          [Sound]
+          EnableAudio = 1
+          AudioFreq = 32000
+          AudioChannels = 2
+          AudioSamples = 1024
+
+          [GamepadMap]
+          EnableGamepad1 = true
+          EnableGamepad2 = false
+          Controls = DpadUp, DpadDown, DpadLeft, DpadRight, Back, Start, B, A, Y, X, Lb, Rb
+          CONFH36S
+          cat > 'dist/SMW H36S.sh' <<'LAUNCHH36S'
+          #!/bin/sh
+          # Offline launcher; keep Knulli SDL2, EGL and audio defaults.
+          set -u
+          ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+          cd "$ROOT/smw-h36s" || exit 1
+          LOG="$PWD/smw-h36s.log"
+          exec >> "$LOG" 2>&1
+          printf '\n[H36S] %s\n' "$(date)"
+          [ "$(uname -m)" = aarch64 ] || { echo 'Expected ARM64'; exit 2; }
+          [ -s smw_assets.dat ] || { echo 'Missing smw_assets.dat (extract legally owned game assets on PC)'; exit 3; }
+          [ -x ./smw ] || { echo 'Missing executable or executable permission'; exit 4; }
+          mkdir -p saves playthrough || exit 5
+          [ -f smw.ini ] || cp smw-default.ini smw.ini || exit 6
+          # Disable R36S-specific raw button guesses. SDL GameController mapping remains active.
+          export SMW_R36S_SELECT_BUTTON="${SMW_R36S_SELECT_BUTTON:--1}"
+          export SMW_R36S_START_BUTTON="${SMW_R36S_START_BUTTON:--1}"
+          export SMW_R36S_VD1_PIPE_FIX=0
+          # Inherit Knulli video/audio variables rather than forcing KMSDRM or a different sink.
+          exec ./smw --config smw.ini
+          LAUNCHH36S
+          cat > dist/LEIA-ME.txt <<'READMEH36S'
+          SMW H36S / KNULLI - PRIMEIRO BUILD EXPERIMENTAL
+          Base: dehalbuq/smw ac5cb7ff8b68bc1749bd419984654911000e7dc9.
+          Motor nativo 60 Hz, PPU 256x224, SDL2 do sistema, aspecto 4:3, filtro bilinear.
+          Nenhum driver, EGL, SDL2 ou libc da firmware e substituido. Nenhum acesso a internet no H36S.
+          1. Extraia o artefato ZIP em SHARE/roms/ports/.
+          2. Coloque smw_assets.dat de uma copia legal em smw-h36s/.
+             Gere o arquivo no PC conforme README do projeto original (assets/restool.py).
+          3. Atualize a lista e abra SMW H36S no menu Ports.
+          4. Para diagnostico envie smw-h36s/smw-h36s.log.
+          5. SELECT + START deve abrir o menu se o SDL mapear os botoes corretamente.
+             A numeracao de botoes do R36S foi desativada; mapeamento H36S ainda nao validado.
+          6. VSync=0 evita espera dupla no primeiro teste. Se houver tearing, teste VSync=1.
+          7. OutputMethod=SDL-Software pode ser usado se a GPU falhar. Aceleracao e preferida.
+          8. PixelPerfect=0 e LinearFiltering=1 mantem aspecto 4:3 e filtro bilinear.
+          A tela e detectada em tempo de execucao. Se nao for 4:3, havera barras para evitar distorcao adicional.
+          O volume/balanco do sistema nao e alterado. O jogo usa a saida SDL2 nativa.
+          Backups: preserve saves/, smw.ini e smw_assets.dat ao atualizar.
+          Nao inclui ROM nem assets comerciais. Nao homologado no H36S.
+          READMEH36S
+          chmod 755 'dist/SMW H36S.sh' dist/smw-h36s/smw
+          sh -n 'dist/SMW H36S.sh'
+          file dist/smw-h36s/smw | tee build-logs/elf.txt
+          readelf -W -h -l -d -V dist/smw-h36s/smw >> build-logs/elf.txt
+          readelf -h dist/smw-h36s/smw | grep -q AArch64
+          readelf -d dist/smw-h36s/smw | grep -q 'libSDL2-2.0.so.0'
+          (cd dist && zip -qr ../SMW-H36S-KNULLI.zip .)
+          unzip -t SMW-H36S-KNULLI.zip
+          sha256sum SMW-H36S-KNULLI.zip > SHA256SUMS.txt
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMW-H36S-KNULLI-${{ env.H36S_OPT }}
+          path: |
+            SMW-H36S-KNULLI.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Upload logs and source diff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMW-H36S-build-logs-${{ env.H36S_OPT }}
+          path: build-logs/
+          if-no-files-found: warn
