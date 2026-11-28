@@ -1,4 +1,4 @@
-name: SMW H36S Remaster Pilot
+name: SMW H36S Remaster V02
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         options: [O1, O2]
         default: O1
   push:
-    branches: [feature/h36s-remastered]
+    branches: [feature/h36s-remastered-v02]
     paths:
       - '.github/workflows/smw-h36s-build.yml'
 
@@ -237,6 +237,7 @@ jobs:
           void RmsMark(unsigned x,const void *tile,unsigned tx,unsigned ty,bool fx,bool fy);
           void RmsCapture(Ppu *p,unsigned y,unsigned x,unsigned clip,unsigned math);
           void RmsCompose(uint8_t *dst,size_t pitch,const uint8_t *src);
+          void RmsHitStats(unsigned long long *out);
           #endif
           RMSH
           cat > src/snes/remaster.c <<'RMSC'
@@ -245,7 +246,7 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
           
-          enum { W=256, H=224, S=3, ART=24*24, MAX_TILES=4096 };
+          enum { W=256, H=224, S=3, ART=24*24, MAX_TILES=12000 };
           typedef struct { uint8_t key[32], art[ART]; } Tile;
           typedef struct { const Tile *tile; uint8_t x,y,fx,fy; } Mark;
           static Tile *tiles;
@@ -254,7 +255,12 @@ jobs:
           static Mark marks[W];
           static uint8_t covered[H][W];
           static uint32_t colors[H][W][S*S];
-          static bool reported;
+          static bool reported, bg_reported[3];
+          static uint32_t row_rgb[256];
+          static bool bg_enabled;
+          static unsigned long long hits[4];
+          typedef struct { unsigned cell; const Tile *tile; unsigned entry, ty, base; } BgCache;
+          static BgCache bg_cache[3];
           static unsigned native_index(const uint8_t *p, unsigned x, unsigned y) {
             unsigned b=7-x;
             return ((p[y*2]>>b)&1) | (((p[y*2+1]>>b)&1)<<1) |
@@ -284,6 +290,7 @@ jobs:
               if(!valid_tile(t+i) || (i && memcmp(t[i-1].key,t[i].key,32)>=0)) goto invalid;
             fclose(fp);
             tiles=t; count=n;
+            bg_enabled=getenv("SMW_REMASTER_BG")==NULL || strcmp(getenv("SMW_REMASTER_BG"),"0")!=0;
             fprintf(stderr,"[REM] pack accepted: %u tiles, scale=3\n",count);
             return;
           invalid:
@@ -297,11 +304,20 @@ jobs:
             if(count) memset(covered,0,sizeof(covered));
           }
           void RmsRowBegin(Ppu *p) {
-            if(RmsActive(p)) memset(marks,0,sizeof(marks));
+            if(RmsActive(p)) {
+              memset(marks,0,sizeof(marks));
+              for(unsigned l=0;l<3;l++) bg_cache[l].cell=~0u;
+              for(unsigned i=0;i<256;i++) {
+                unsigned c=p->cgram[i];
+                row_rgb[i]=(uint32_t)p->brightnessMult[c&31]<<16 |
+                  (uint32_t)p->brightnessMult[(c>>5)&31]<<8 | p->brightnessMult[(c>>10)&31];
+              }
+            }
           }
-          const void *RmsFind(Ppu *p,unsigned addr) {
+          static const Tile *find_depth(Ppu *p,unsigned addr,unsigned words) {
             uint8_t key[32];
-            for(unsigned i=0;i<16;i++) {
+            memset(key,0,sizeof(key));
+            for(unsigned i=0;i<words;i++) {
               uint16_t v=p->vram[(addr+i)&0x7fff];
               key[i*2]=v; key[i*2+1]=v>>8;
             }
@@ -313,26 +329,66 @@ jobs:
             }
             return NULL;
           }
+          const void *RmsFind(Ppu *p,unsigned addr) { return find_depth(p,addr,16); }
+          /* Reconstruct the exact winning Mode 1 BG sample using the same tilemap
+           * arithmetic as the stock fast PPU. Cache each visible cell per scanline.
+           * Validate the original palette index; unsupported modes stay stock. */
+          static bool bg_mark(Ppu *p,unsigned y,unsigned x,unsigned layer,unsigned z,Mark *m,unsigned *base) {
+            if(!bg_enabled || PPU_mode(p)!=1 || PPU_bigTiles(p,layer) ||
+                (PPU_mosaicSize(p)>1 && PPU_mosaicEnabled(p,layer))) return false;
+            unsigned sx=x+p->hScroll[layer], sy=y+p->vScroll[layer], cell=sx>>3;
+            BgCache *c=bg_cache+layer;
+            if(c->cell!=cell) {
+              c->cell=cell;
+              unsigned sc=PPU_bgTilemapAdr(p,layer)+(((sy>>3)&31)<<5);
+              if((sy&256) && PPU_bgTilemapHigher(p,layer))
+                sc+=PPU_bgTilemapWider(p,layer)?0x800:0x400;
+              if((sx&256) && PPU_bgTilemapWider(p,layer)) sc+=0x400;
+              unsigned entry=p->vram[(sc+(cell&31))&0x7fff];
+              unsigned words=layer==2?8:16;
+              c->entry=entry;
+              c->ty=(entry&0x8000)?7-(sy&7):sy&7;
+              c->base=layer==2?(entry&0x1c00)>>8:(entry&0x1c00)>>6;
+              c->tile=find_depth(p,(PPU_bgTileAdr(p,layer)+(entry&1023)*words)&0x7fff,words);
+            }
+            if(!c->tile) return false;
+            bool fx=(c->entry&0x4000)!=0, fy=(c->entry&0x8000)!=0;
+            unsigned tx=fx?7-(sx&7):sx&7;
+            unsigned index=native_index(c->tile->key,tx,c->ty);
+            if(!index || c->base+index!=(z&255)) return false;
+            *m=(Mark){c->tile,tx,c->ty,fx,fy}; *base=c->base; return true;
+          }
           void RmsMark(unsigned x,const void *tile,unsigned tx,unsigned ty,bool fx,bool fy) {
             if(x>=W || !tile || tx>=8 || ty>=8) return;
             marks[x]=(Mark){tile,tx,ty,fx,fy};
           }
           void RmsCapture(Ppu *p,unsigned y,unsigned x,unsigned clip,unsigned math) {
-            if(x>=W || y<1 || y>H || clip!=31 || !marks[x].tile) return;
+            if(x>=W || y<1 || y>H || clip!=31) return;
             unsigned z=p->bgBuffers[0].data[x], layer=(z>>8)&15;
-            if((layer!=4 && layer!=6) || z!=p->objBuffer.data[x] || (math&(1u<<layer))) return;
-            const Mark *m=marks+x;
-            unsigned base=z&0xf0;
+            if(math&(1u<<layer)) return;
+            Mark bg;
+            const Mark *m;
+            unsigned base,kind;
+            if(layer==4 || layer==6) {
+              if(!marks[x].tile || z!=p->objBuffer.data[x]) return;
+              m=marks+x; base=z&0xf0; kind=3;
+            } else if(layer<=2) {
+              if(!bg_mark(p,y,x,layer,z,&bg,&base)) return;
+              m=&bg; kind=layer;
+            } else return;
+            hits[kind]++;
             for(unsigned sy=0;sy<S;sy++) for(unsigned sx=0;sx<S;sx++) {
               unsigned iy=m->y*S+(m->fy?S-1-sy:sy);
               unsigned ix=m->x*S+(m->fx?S-1-sx:sx);
               unsigned index=m->tile->art[iy*24+ix];
-              unsigned color=p->cgram[base+index];
-              colors[y-1][x][sy*S+sx]=(uint32_t)p->brightnessMult[color&31]<<16 |
-                  (uint32_t)p->brightnessMult[(color>>5)&31]<<8 | p->brightnessMult[(color>>10)&31];
+              colors[y-1][x][sy*S+sx]=row_rgb[base+index];
             }
             covered[y-1][x]=1;
-            if(!reported) { reported=true; fprintf(stderr,"[REM] first visible replacement drawn\n"); }
+            if(kind==3 && !reported) { reported=true; fprintf(stderr,"[REM] first visible sprite replacement drawn\n"); }
+            if(kind<3 && !bg_reported[kind]) { bg_reported[kind]=true; fprintf(stderr,"[REM] first visible BG%u replacement drawn\n",kind+1); }
+          }
+          void RmsHitStats(unsigned long long *out) {
+            for(unsigned i=0;i<4;i++) { out[i]=hits[i]; hits[i]=0; }
           }
           void RmsCompose(uint8_t *dst,size_t pitch,const uint8_t *src) {
             for(unsigned y=0;y<H;y++) {
@@ -419,11 +475,110 @@ jobs:
             p->bgBuffers[0].data[0]=0xc001; RmsCapture(p,1,0,31,0);
             RmsCompose((uint8_t*)dst,768*4,(uint8_t*)src);
             assert(dst[0]==0x123456);
+            p->bgmode=1; p->bgXsc[0]=4; p->bgXsc[2]=8;
+            p->cgram[1]=31; p->cgram[2]=31<<5;
+            p->vram[0x400]=0; p->vram[0x800]=0;
+            RmsBegin(p); RmsRowBegin(p);
+            p->bgBuffers[0].data[0]=0xc001;
+            RmsCapture(p,1,0,31,0); /* row 1 has no tile pixels */
+            RmsCompose((uint8_t*)dst,768*4,(uint8_t*)src); assert(dst[0]==0x123456);
+            p->vScroll[0]=p->vScroll[2]=7; /* visible line 1 -> tile row 0 of next tilemap row */
+            p->vram[0x420]=0; p->vram[0x820]=0;
+            RmsBegin(p); RmsRowBegin(p); p->bgBuffers[0].data[0]=0xc001;
+            RmsCapture(p,1,0,31,0); RmsCompose((uint8_t*)dst,768*4,(uint8_t*)src);
+            assert(dst[0]==0xff0000 && dst[2]==0x00ff00);
+            RmsBegin(p); RmsRowBegin(p); p->bgBuffers[0].data[0]=0xf201;
+            RmsCapture(p,1,0,31,0); RmsCompose((uint8_t*)dst,768*4,(uint8_t*)src);
+            assert(dst[0]==0xff0000 && dst[2]==0x00ff00);
+            p->mosaic=0x11;
+            RmsBegin(p); RmsRowBegin(p); p->bgBuffers[0].data[0]=0xc001;
+            RmsCapture(p,1,0,31,0); RmsCompose((uint8_t*)dst,768*4,(uint8_t*)src);
+            assert(dst[0]==0x123456);
             free(p); remove("remaster/sprites.rm3"); puts("Remaster synthetic tests passed"); return 0;
           }
           RMSTEST
           gcc -O2 -Wall -Wextra -Isrc /tmp/test_remaster.c src/snes/remaster.c -o /tmp/test_remaster
           /tmp/test_remaster 2>&1 | tee build-logs/remaster-test.log
+          cat > src/remaster_perf.h <<'PERFH'
+          #ifndef REMASTER_PERF_H
+          #define REMASTER_PERF_H
+          #include <SDL.h>
+          void PerfTick(void);
+          void PerfRenderBegin(void);
+          void PerfDraw(SDL_Renderer *r,int w,int h);
+          void PerfPresented(void);
+          #endif
+          PERFH
+          cat > src/remaster_perf.c <<'PERFC'
+          #include "remaster_perf.h"
+          #include "snes/remaster.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          static Uint64 hz,start,display_start,previous,interval_sum,interval_max,slow,intervals;
+          static unsigned frames,ticks,display_frames,shown,draws;
+          static Uint64 render_begin,render_sum;
+          static int active=-1;
+          static const unsigned short glyph[13]={0x7b6f,0x2492,0x73e7,0x73cf,0x5bc9,0x79cf,0x79ef,0x7249,0x7bef,0x7bcf,0x79e4,0x7be4,0x79cf};
+          static bool enabled(void) {
+            if(active<0) {const char *s=getenv("SMW_FPS");active=(!s||strcmp(s,"0"))!=0;}
+            return active!=0;
+          }
+          void PerfTick(void) { if(enabled()) ticks++; }
+          void PerfRenderBegin(void) { if(enabled()) render_begin=SDL_GetPerformanceCounter(); }
+          void PerfDraw(SDL_Renderer *r,int w,int h) {
+            if(!enabled()||w<80||h<30)return;
+            unsigned n=shown>999?999:shown;
+            unsigned seq[]={10,11,12,n/100,(n/10)%10,n%10};
+            const int s=2, boxw=6*4*s+6, boxh=5*s+6;
+            SDL_Rect box={w-boxw-4,4,boxw,boxh};
+            SDL_SetRenderDrawColor(r,12,16,20,255); SDL_RenderFillRect(r,&box);
+            SDL_SetRenderDrawColor(r,shown>=57?110:255,shown>=57?245:190,130,255);
+            SDL_Rect dots[90]; int count=0;
+            for(unsigned k=0;k<6;k++) for(int y=0;y<5;y++) for(int x=0;x<3;x++)
+              if(glyph[seq[k]]&(1u<<(14-y*3-x))) dots[count++]=(SDL_Rect){box.x+3+(int)k*4*s+x*s,box.y+3+y*s,s,s};
+            SDL_RenderFillRects(r,dots,count);
+          }
+          void PerfPresented(void) {
+            if(!enabled())return;
+            Uint64 now=SDL_GetPerformanceCounter();
+            if(!hz) hz=SDL_GetPerformanceFrequency();
+            if(!hz)return;
+            if(!start) { start=display_start=previous=now; ticks=0; unsigned long long h[4];RmsHitStats(h);return; }
+            Uint64 dt=now-previous; previous=now;
+            frames++;display_frames++;intervals++;interval_sum+=dt;
+            if(dt>interval_max)interval_max=dt;
+            if(dt>hz/50)slow++;
+            if(render_begin && now>=render_begin){render_sum+=now-render_begin;draws++;}
+            if(now-display_start>=hz) {
+              shown=(unsigned)((display_frames*hz+(now-display_start)/2)/(now-display_start));
+              display_start=now;display_frames=0;
+            }
+            if(now-start>=5*hz) {
+              double sec=(double)(now-start)/hz;unsigned long long h[4];RmsHitStats(h);
+              fprintf(stderr,"[PERF] fps=%.2f logic_hz=%.2f avg_frame_ms=%.2f max_frame_ms=%.2f over20ms=%llu/%llu draw_ms=%.2f scale=%d replaced_px BG1=%llu BG2=%llu HUD=%llu OBJ=%llu\n",
+                frames/sec,ticks/sec,intervals?1000.0*interval_sum/hz/intervals:0,
+                1000.0*interval_max/hz,(unsigned long long)slow,(unsigned long long)intervals,
+                draws?1000.0*render_sum/hz/draws:0,RmsScale(),h[0],h[1],h[2],h[3]);
+              fflush(stderr);start=now;frames=ticks=draws=0;interval_sum=interval_max=slow=intervals=render_sum=0;
+            }
+          }
+          PERFC
+          cat > /tmp/perf_patch.py <<'PERFPY'
+          from pathlib import Path
+          p=Path('src/main.c')
+          s=p.read_text()
+          def one(a,b):
+              global s
+              if s.count(a)!=1: raise SystemExit('FPS anchor: '+repr(a))
+              s=s.replace(a,b,1)
+          one('#include "snes/remaster.h"','#include "snes/remaster.h"\n#include "remaster_perf.h"')
+          one('static void DrawPpuFrameWithPerf(void) {','static void DrawPpuFrameWithPerf(void) {\n  PerfRenderBegin();')
+          one('  SDL_RenderPresent(g_renderer); // vsyncs to 60 FPS?', '  PerfDraw(g_renderer,sw,sh);\n  SDL_RenderPresent(g_renderer);\n  PerfPresented();')
+          one('      h36s_frame_ready = true;', '      h36s_frame_ready = true;\n      PerfTick();')
+          p.write_text(s)
+          PERFPY
+          python3 /tmp/perf_patch.py
           git diff -- src/main.c src/snes/ppu.c > build-logs/remaster.diff
       - name: Verify aspect geometry and SDL2 texture scale API
         shell: bash
@@ -463,15 +618,15 @@ jobs:
           case "$H36S_OPT" in O1|O2) ;; *) exit 2;; esac
           OPT="-$H36S_OPT -g0 -DR36S_RELEASE=1 -fno-lto -fno-strict-aliasing -fwrapv -fno-omit-frame-pointer -fno-optimize-sibling-calls -fstack-protector-strong -mcpu=cortex-a53 -mtune=cortex-a53 -DSYSTEM_VOLUME_MIXER_AVAILABLE=0 -I. $(sdl2-config --cflags)"
           make -j4 smw CC=gcc CFLAGS="$OPT" LDFLAGS='-no-pie -Wl,--build-id=sha1' 2>&1 | tee build-logs/compile.log
-          mkdir -p dist/smw-h36s-remaster
-          cp smw dist/smw-h36s-remaster/smw
-          strip --strip-unneeded dist/smw-h36s-remaster/smw
-          cp LICENSE.txt dist/smw-h36s-remaster/LICENSE.txt
+          mkdir -p dist/smw-h36s-remaster-v02
+          cp smw dist/smw-h36s-remaster-v02/smw
+          strip --strip-unneeded dist/smw-h36s-remaster-v02/smw
+          cp LICENSE.txt dist/smw-h36s-remaster-v02/LICENSE.txt
       - name: Create offline port package
         shell: bash
         run: |
           set -euo pipefail
-          cat > dist/smw-h36s-remaster/smw-default.ini <<'CONFH36S'
+          cat > dist/smw-h36s-remaster-v02/smw-default.ini <<'CONFH36S'
           [General]
           Autosave = 0
           DisableFrameDelay = 0
@@ -501,16 +656,17 @@ jobs:
           EnableGamepad2 = false
           Controls = DpadUp, DpadDown, DpadLeft, DpadRight, Back, Start, B, A, Y, X, Lb, Rb
           CONFH36S
-          cat > 'dist/SMW H36S Remaster.sh' <<'LAUNCHH36S'
+          cat > 'dist/SMW H36S Remaster V02.sh' <<'LAUNCHH36S'
           #!/bin/sh
           ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
-          LOG=/userdata/system/smw-remaster.txt
-          if ! ( : > "$LOG" ) 2>/dev/null; then LOG="$ROOT/smw-remaster.txt"; fi
+          MODE=${SMW_REMASTER_MODE:-full}
+          LOG="/userdata/system/smw-remaster-v02-$MODE.txt"
+          if ! ( : > "$LOG" ) 2>/dev/null; then LOG="$ROOT/smw-remaster-v02-$MODE.txt"; fi
           exec >> "$LOG" 2>&1
-          echo '=== SMW Remaster 3x pilot ==='
+          echo "=== SMW Remaster V02: $MODE ==="
           date
           uname -a
-          cd "$ROOT/smw-h36s-remaster" || exit 2
+          cd "$ROOT/smw-h36s-remaster-v02" || exit 2
           [ -x ./smw ] || { echo 'Missing smw executable'; exit 3; }
           [ -s ./smw_assets.dat ] || { echo 'Copy your smw_assets.dat here'; exit 4; }
           [ -s remaster/sprites.rm3 ] || echo 'No remaster pack; will start original mode'
@@ -520,14 +676,20 @@ jobs:
           if command -v timeout >/dev/null 2>&1 && [ -x /lib/ld-linux-aarch64.so.1 ]; then
             timeout 5 /lib/ld-linux-aarch64.so.1 --list ./smw || exit 6
           fi
-          export SMW_R36S_SELECT_BUTTON=-1 SMW_R36S_START_BUTTON=-1 SMW_R36S_VD1_PIPE_FIX=0 SMW_REMASTER=1
+          export SMW_R36S_SELECT_BUTTON=-1 SMW_R36S_START_BUTTON=-1 SMW_R36S_VD1_PIPE_FIX=0 SMW_FPS=1 SMW_REMASTER=1 SMW_REMASTER_BG=1
+          case "$MODE" in
+            original) export SMW_REMASTER=0;;
+            sprites) export SMW_REMASTER_BG=0;;
+            full) ;;
+            *) exit 7;;
+          esac
           unset SMW_H36S_SOFTWARE
-          echo 'Starting pilot; 25 second safety limit'
+          echo 'Starting game; 12 hour safety limit; metrics every 5 seconds'
           if command -v timeout >/dev/null 2>&1; then
             if timeout --help 2>&1 | grep -q -- '-k'; then
-              timeout -k 3 25 ./smw --config "$CONF"
+              timeout -k 3 43200 ./smw --config "$CONF"
             else
-              timeout 25 ./smw --config "$CONF"
+              timeout 43200 ./smw --config "$CONF"
             fi
           else
             ./smw --config "$CONF"
@@ -536,40 +698,57 @@ jobs:
           echo "SMW_EXIT=$rc"
           exit "$rc"
           LAUNCHH36S
+          cat > 'dist/SMW H36S V02 Original.sh' <<'BASELINE'
+          #!/bin/sh
+          export SMW_REMASTER_MODE=original
+          exec "$(dirname -- "$0")/SMW H36S Remaster V02.sh" "$@"
+          BASELINE
+          cat > 'dist/SMW H36S V02 Sprites.sh' <<'SPRITES'
+          #!/bin/sh
+          export SMW_REMASTER_MODE=sprites
+          exec "$(dirname -- "$0")/SMW H36S Remaster V02.sh" "$@"
+          SPRITES
           cat > dist/LEIA-ME.txt <<'READMEH36S'
-          SMW REMASTER H36S - PILOTO
-          Instale em SHARE/roms/ports/. Nao substitui a versao original.
-          Copie seu smw_assets.dat para smw-h36s-remaster/.
-          Copie o pack privado sprites.rm3 para smw-h36s-remaster/remaster/.
-          Abra SMW H36S Remaster no menu Ports. Teste de 25 segundos.
-          Log: SHARE/system/smw-remaster.txt.
-          Pack ausente ou invalido: modo original. Somente sprites, mascara original preservada.
-          Saida 640x480, filtro bilinear; com pack, framebuffer 768x672.
-          Nao inclui assets comerciais. Nao homologado fisicamente.
+          SMW REMASTER H36S V02
+          Extraia em SHARE/roms/ports/. Preserva V01.
+          Copie seu smw_assets.dat para smw-h36s-remaster-v02/.
+          Copie pack privado sprites.rm3 para smw-h36s-remaster-v02/remaster/.
+          Remaster V02: sprites + BG1/BG2 + HUD BG3 Mode 1, escala 3x.
+          Original: sem pack, referencia de FPS. Sprites: sem substituicoes BG.
+          Tres modos usam a mesma pasta de saves. Saia do jogo antes de trocar.
+          Medidor FPS real de apresentacoes SDL, log a cada 5 segundos.
+          Logs: SHARE/system/smw-remaster-v02-full.txt, -original.txt, -sprites.txt.
+          Use a mesma fase por pelo menos 2 minutos em cada modo.
+          Mode7, mosaic, efeitos de cor e tiles sem correspondencia: fallback original.
+          Saida 640x480 bilinear; framebuffer 768x672 no remaster.
+          SELECT+START abre menu se SDL mapeia botoes. Limite de seguranca 12 horas.
+          Nao inclui assets comerciais. V02 ainda nao testado fisicamente.
           READMEH36S
-          mkdir -p dist/smw-h36s-remaster/remaster
-          printf '%s\n' 'Coloque sprites.rm3 aqui.' > dist/smw-h36s-remaster/remaster/LEIA-ME.txt
-          chmod 755 'dist/SMW H36S Remaster.sh' dist/smw-h36s-remaster/smw
-          sh -n 'dist/SMW H36S Remaster.sh'
-          file dist/smw-h36s-remaster/smw | tee build-logs/elf.txt
-          readelf -W -h -l -d -V dist/smw-h36s-remaster/smw >> build-logs/elf.txt
-          readelf -h dist/smw-h36s-remaster/smw | grep -q AArch64
-          readelf -d dist/smw-h36s-remaster/smw | grep -q 'libSDL2-2.0.so.0'
-          (cd dist && zip -qr ../SMW-H36S-REMASTER.zip .)
-          unzip -t SMW-H36S-REMASTER.zip
-          sha256sum SMW-H36S-REMASTER.zip > SHA256SUMS.txt
+          mkdir -p dist/smw-h36s-remaster-v02/remaster
+          printf '%s\n' 'Coloque sprites.rm3 aqui.' > dist/smw-h36s-remaster-v02/remaster/LEIA-ME.txt
+          chmod 755 dist/*.sh dist/smw-h36s-remaster-v02/smw
+          sh -n 'dist/SMW H36S V02 Original.sh'
+          sh -n 'dist/SMW H36S V02 Sprites.sh'
+          sh -n 'dist/SMW H36S Remaster V02.sh'
+          file dist/smw-h36s-remaster-v02/smw | tee build-logs/elf.txt
+          readelf -W -h -l -d -V dist/smw-h36s-remaster-v02/smw >> build-logs/elf.txt
+          readelf -h dist/smw-h36s-remaster-v02/smw | grep -q AArch64
+          readelf -d dist/smw-h36s-remaster-v02/smw | grep -q 'libSDL2-2.0.so.0'
+          (cd dist && zip -qr ../SMW-H36S-REMASTER-V02.zip .)
+          unzip -t SMW-H36S-REMASTER-V02.zip
+          sha256sum SMW-H36S-REMASTER-V02.zip > SHA256SUMS.txt
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: SMW-H36S-REMASTER-${{ env.H36S_OPT }}
+          name: SMW-H36S-REMASTER-V02-${{ env.H36S_OPT }}
           path: |
-            SMW-H36S-REMASTER.zip
+            SMW-H36S-REMASTER-V02.zip
             SHA256SUMS.txt
           if-no-files-found: error
       - name: Upload logs and source diff
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: SMW-H36S-remaster-logs-${{ env.H36S_OPT }}
+          name: SMW-H36S-remaster-v02-logs-${{ env.H36S_OPT }}
           path: build-logs/
           if-no-files-found: warn
