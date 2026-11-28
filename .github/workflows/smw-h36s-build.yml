@@ -148,6 +148,55 @@ jobs:
                 if (g_audio_device)''', '''    if (R36SQuitMenu_IsOpen()) {
                 r36s_next_logic_tick = SDL_GetPerformanceCounter();
                 if (g_audio_device)''', 'quit menu clock')
+          replace('  ParseConfigFile(config_file);', '''  g_config.enable_audio = true;
+            ParseConfigFile(config_file);
+            if (getenv("SMW_H36S_SOFTWARE"))
+              g_config.output_method = kOutputMethod_SDLSoftware;
+            fprintf(stderr, "[H36S] loading assets\\n");''', 'startup configuration')
+          replace('  LoadAssets();', '  LoadAssets();\n  fprintf(stderr, "[H36S] assets loaded\\n");', 'asset checkpoint')
+          replace('  if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {', '''  fprintf(stderr, "[H36S] initializing SDL video and controllers\n");
+            if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {''', 'separate audio init')
+          replace('  bool custom_size =', '''  fprintf(stderr, "[H36S] SDL video driver=%s\n", SDL_GetCurrentVideoDriver());
+            bool custom_size =''', 'video checkpoint')
+          replace('  SDL_Window *window = SDL_CreateWindow', '''  fprintf(stderr, "[H36S] creating window %dx%d flags=0x%x\n", window_width, window_height, (unsigned)g_win_flags);
+            SDL_Window *window = SDL_CreateWindow''', 'window checkpoint')
+          replace('  if (!g_renderer_funcs.Initialize(window))', '''  fprintf(stderr, "[H36S] initializing renderer (output=%d)\n", g_config.output_method);
+            if (!g_renderer_funcs.Initialize(window))''', 'renderer checkpoint')
+          replace('  bool enable_audio = true;\n  if (enable_audio) {', '''  if (g_config.enable_audio && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
+              fprintf(stderr, "[H36S] audio init failed: %s\\n", SDL_GetError());
+            if (g_config.enable_audio && SDL_WasInit(SDL_INIT_AUDIO)) {
+              fprintf(stderr, "[H36S] opening audio (%s, %d Hz)\\n", SDL_GetCurrentAudioDriver(), g_config.audio_freq);''', 'optional audio')
+          replace('''    if (g_audio_device == 0) {
+                printf("Failed to open audio device: %s\\n", SDL_GetError());
+                return 1;
+              }
+              g_audio_channels = 2;
+              g_frames_per_block = (534 * have.freq) / 32000;
+              g_audiobuffer = (uint8 *)calloc(g_frames_per_block * have.channels * sizeof(int16), 1);''', '''    if (g_audio_device == 0) {
+                fprintf(stderr, "[H36S] audio device unavailable: %s\\n", SDL_GetError());
+              } else {
+                g_audio_channels = 2;
+                g_frames_per_block = (534 * have.freq) / 32000;
+                g_audiobuffer = (uint8 *)calloc(g_frames_per_block * have.channels * sizeof(int16), 1);
+                if (!g_audiobuffer) {
+                  SDL_CloseAudioDevice(g_audio_device);
+                  g_audio_device = 0;
+                  fprintf(stderr, "[H36S] audio buffer allocation failed\\n");
+                }
+              }''', 'nonfatal audio device failure')
+          replace('  SDL_PauseAudioDevice(g_audio_device, 1);\n  SDL_CloseAudioDevice(g_audio_device);', '''  if (g_audio_device) {
+              SDL_PauseAudioDevice(g_audio_device, 1);
+              SDL_CloseAudioDevice(g_audio_device);
+            }''', 'audio cleanup')
+          replace('  bool running = true;', '  fprintf(stderr, "[H36S] entering game loop\\n");\n  bool running = true;', 'loop checkpoint')
+          replace('    if (h36s_frame_ready && !g_snes->disableRender) {\n      DrawPpuFrameWithPerf();', '''    if (h36s_frame_ready && !g_snes->disableRender) {
+                static bool first_frame = true;
+                if (first_frame) fprintf(stderr, "[H36S] drawing first frame\\n");
+                DrawPpuFrameWithPerf();
+                if (first_frame) {
+                  fprintf(stderr, "[H36S] first draw returned\\n");
+                  first_frame = false;
+                }''', 'first frame checkpoints')
           p.write_text(s, encoding='utf-8', newline='\n')
           print('H36S: SDL2 native, 4:3, texture bilinear, one draw per simulation tick')
 
@@ -254,8 +303,12 @@ jobs:
           ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
           cd "$ROOT/smw-h36s" || exit 1
           LOG="$PWD/smw-h36s.log"
+          if [ "${SMW_H36S_SOFTWARE:-}" = 1 ]; then
+            LOG="$PWD/smw-h36s-software.log"
+          fi
           exec >> "$LOG" 2>&1
-          printf '\n[H36S] %s\n' "$(date)"
+          printf '\n[H36S] launcher started (software=%s)\n' "${SMW_H36S_SOFTWARE:-0}"
+          printf '[H36S] %s\n' "$(date)"
           [ "$(uname -m)" = aarch64 ] || { echo 'Expected ARM64'; exit 2; }
           [ -s smw_assets.dat ] || { echo 'Missing smw_assets.dat (extract legally owned game assets on PC)'; exit 3; }
           [ -x ./smw ] || { echo 'Missing executable or executable permission'; exit 4; }
@@ -268,6 +321,11 @@ jobs:
           # Inherit Knulli video/audio variables rather than forcing KMSDRM or a different sink.
           exec ./smw --config smw.ini
           LAUNCHH36S
+          cat > 'dist/SMW H36S Software.sh' <<'SOFTWAREH36S'
+          #!/bin/sh
+          export SMW_H36S_SOFTWARE=1
+          exec "$(dirname -- "$0")/SMW H36S.sh" "$@"
+          SOFTWAREH36S
           cat > dist/LEIA-ME.txt <<'READMEH36S'
           SMW H36S / KNULLI - PRIMEIRO BUILD EXPERIMENTAL
           Base: dehalbuq/smw ac5cb7ff8b68bc1749bd419984654911000e7dc9.
@@ -277,7 +335,9 @@ jobs:
           2. Coloque smw_assets.dat de uma copia legal em smw-h36s/.
              Gere o arquivo no PC conforme README do projeto original (assets/restool.py).
           3. Atualize a lista e abra SMW H36S no menu Ports.
-          4. Para diagnostico envie smw-h36s/smw-h36s.log.
+          4. Em caso de tela preta ou travamento, abra SMW H36S Software no menu Ports.
+             Esse launcher usa o renderizador SDL por software com o mesmo smw.ini e saves.
+             Logs: smw-h36s/smw-h36s.log e smw-h36s/smw-h36s-software.log.
           5. SELECT + START deve abrir o menu se o SDL mapear os botoes corretamente.
              A numeracao de botoes do R36S foi desativada; mapeamento H36S ainda nao validado.
           6. VSync=0 evita espera dupla no primeiro teste. Se houver tearing, teste VSync=1.
@@ -288,7 +348,8 @@ jobs:
           Backups: preserve saves/, smw.ini e smw_assets.dat ao atualizar.
           Nao inclui ROM nem assets comerciais. Nao homologado no H36S.
           READMEH36S
-          chmod 755 'dist/SMW H36S.sh' dist/smw-h36s/smw
+          chmod 755 'dist/SMW H36S.sh' 'dist/SMW H36S Software.sh' dist/smw-h36s/smw
+          sh -n 'dist/SMW H36S Software.sh' 
           sh -n 'dist/SMW H36S.sh'
           file dist/smw-h36s/smw | tee build-logs/elf.txt
           readelf -W -h -l -d -V dist/smw-h36s/smw >> build-logs/elf.txt
