@@ -1,0 +1,2 @@
+# License audit
+Vita base LICENSE.txt: MIT (snesrev/elzo_d) and Opus BSD-style notice. Preserve both. SDL2 2.28.5 license must be included when redistributing the APK; inspect vendor/SDL/LICENSE.txt. No code copied from complementary projects (snesrev upstream aside): dehalbuq/smw, wide-snes-NX, snes9x_3ds, blargSnes, bsnes-hd are pending license review before reuse. No proprietary assets included. Original README remains in upstream commit history.

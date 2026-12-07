@@ -1,0 +1,2 @@
+# LYS A1/T8G target
+User-reported: Android 8.1/API 27, ARMv7 userspace, Cortex-A53 quad, Mali-T720 Midgard r18p0, GLES 3.1, 1 GB, 1280×720. SoC MT6735 vs MT6737 and 48.86 Hz refresh remain unconfirmed. Native Mali GLES must be observed at startup. No Vulkan. Use dumpsys display for fractional mode info, getprop, dumpsys meminfo. Do not infer GPU execution time from swap duration. If actual refresh is 48.86 Hz, 60 unique visible frames/s cannot be guaranteed; logic must later be decoupled.

@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <SDL.h>
+#ifdef __ANDROID__
+#include <SDL_system.h>
+#endif
 #ifdef _WIN32
 #include "platform/win32/volume_control.h"
 #include <direct.h>
@@ -89,8 +92,8 @@ bool g_other_image = true;
 struct SpcPlayer *g_spc_player;
 
 #ifndef __vita__
-static uint8_t g_pixels[256 * 4 * 240];
-static uint8_t g_my_pixels[256 * 4 * 240];
+static uint8_t g_pixels[(256 + 2 * kPpuExtraLeftRight) * 4 * 240];
+static uint8_t g_my_pixels[(256 + 2 * kPpuExtraLeftRight) * 4 * 240];
 #else
   static uint8_t *g_pixels;
 static uint8_t *g_my_pixels;
@@ -218,11 +221,15 @@ static SDL_HitTestResult HitTestCallback(SDL_Window *win, const SDL_Point *pt, v
 }
 
 void RtlDrawPpuFrame(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
+  #ifdef __ANDROID__
+  // The preview widens the PPU, not the gameplay camera or spawn logic.
+  g_ppu->extraLeftCur = g_ppu->extraRightCur = g_ppu->extraLeftRight = g_config.extended_aspect_ratio;
+  #endif
   g_rtl_game_info->draw_ppu_frame();
 #ifndef __vita__  
   uint8 *ppu_pixels = g_other_image ? g_my_pixels : g_pixels;
   for (size_t y = 0, y_end = g_snes_height; y < y_end; y++)
-    memcpy((uint8 *)pixel_buffer + y * pitch, ppu_pixels + y * 256 * 4, 256 * 4)
+    memcpy((uint8 *)pixel_buffer + y * pitch, ppu_pixels + y * g_snes_width * 4, g_snes_width * 4);
 #endif
 }
 
@@ -579,6 +586,10 @@ int main(int argc, char** argv) {
   SwitchImpl_Init();
 #endif
   argc--, argv++;
+#ifdef __ANDROID__
+  const char *dir = SDL_AndroidGetExternalStoragePath();
+  if (!dir || chdir(dir) != 0) { SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Cannot enter external files directory"); return 1; }
+#endif
   const char *config_file = NULL;
   if (argc >= 2 && strcmp(argv[0], "--config") == 0) {
     config_file = argv[1];
@@ -591,6 +602,19 @@ int main(int argc, char** argv) {
     argc -= 1, argv += 1;
   }
   ParseConfigFile(config_file);
+#ifdef __ANDROID__
+  g_config.output_method = kOutputMethod_OpenGL; // Never use SDL software or desktop GL.
+  g_config.fullscreen = 1;
+  g_config.ignore_aspect_ratio = false;
+  g_config.new_renderer = true;
+  g_new_ppu = true;
+  g_config.disable_frame_delay = false;
+  g_config.extended_aspect_ratio = 0;
+  FILE *wide = fopen("wide.txt", "r");
+  if (wide) { if (fgetc(wide) == '1') g_config.extended_aspect_ratio = kPpuExtraLeftRight; fclose(wide); }
+  g_config.extend_y = false;
+  SDL_Log("SMW Android: PPU %dx224; experimental wide=%d", 256 + 2 * g_config.extended_aspect_ratio, g_config.extended_aspect_ratio != 0);
+#endif
 
   LoadAssets();
 
@@ -680,7 +704,9 @@ error_reading:;
     return 1;
   }
   g_window = window;
+#ifndef __ANDROID__
   SDL_SetWindowHitTest(window, HitTestCallback, NULL);
+#endif
 
   if (!g_renderer_funcs.Initialize(window))
     return 1;
@@ -718,8 +744,8 @@ error_reading:;
   g_tex = vita2d_create_empty_texture_format(256, 240, SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1RGB);
   g_my_pixels = g_pixels = vita2d_texture_get_datap(g_tex);
 #endif
-  PpuBeginDrawing(g_snes->ppu, g_pixels, 256 * 4, 0);
-  PpuBeginDrawing(g_my_ppu, g_my_pixels, 256 * 4, 0);
+  PpuBeginDrawing(g_snes->ppu, g_pixels, g_snes_width * 4, 0);
+  PpuBeginDrawing(g_my_ppu, g_my_pixels, g_snes_width * 4, 0);
 
   if (g_config.save_playthrough)
     MkDir("playthrough");
@@ -820,7 +846,14 @@ error_reading:;
     if (g_input_state & 0xf0000)
       g_gamepad[1].axis_buttons = 0;
     uint32 inputs = g_input_state | g_gamepad[0].axis_buttons | g_gamepad[1].axis_buttons << 12;
+#ifdef __ANDROID__
+    uint64 tick0 = SDL_GetPerformanceCounter();
+#endif
     uint8 is_replay = RtlRunFrame(inputs | GetActiveControllers());
+#ifdef __ANDROID__
+    extern void AndroidBenchLogic(uint64 ticks);
+    AndroidBenchLogic(SDL_GetPerformanceCounter() - tick0);
+#endif
 
     frameCtr++;
     g_snes->disableRender = (g_turbo ^ (is_replay & g_replay_turbo)) && (frameCtr & (g_turbo ? 0xf : 0x7f)) != 0;
@@ -999,6 +1032,9 @@ static void HandleCommand(uint32 j, bool pressed) {
     case kKeys_WindowSmaller: ChangeWindowScale(-1); break;
     case kKeys_DisplayPerf: g_display_perf ^= 1; break;
     case kKeys_ToggleRenderer:
+#ifdef __ANDROID__
+      if (g_config.extended_aspect_ratio) break; // Old PPU is only a 256-pixel reference.
+#endif
       g_ppu_render_flags ^= kPpuRenderFlags_NewRenderer; 
       printf("New renderer = %x\n", g_ppu_render_flags & kPpuRenderFlags_NewRenderer);
       g_new_ppu = (g_ppu_render_flags & kPpuRenderFlags_NewRenderer) != 0;

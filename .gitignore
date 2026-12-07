@@ -21,3 +21,13 @@ __pycache__
 *.elf
 *.sfo
 *.bin
+# Android local dependencies and copyrighted game resources
+/android/vendor/
+/android/.gradle/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+*.apk
+*.sfc
+smw_assets.dat
+benchmark.csv

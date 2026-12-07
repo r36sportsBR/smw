@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'br.r36sports.smw'
+    compileSdk 35
+    ndkVersion '26.3.11579264'
+    defaultConfig {
+        applicationId 'br.r36sports.smw'
+        minSdk 27
+        targetSdk 27
+        versionCode 1
+        versionName '0.1.0-alpha'
+        ndk { abiFilters 'armeabi-v7a' }
+        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared' } }
+    }
+    externalNativeBuild { cmake { path 'CMakeLists.txt'; version '3.22.1' } }
+    sourceSets { main { java.srcDirs += '../vendor/SDL/android-project/app/src/main/java' } }
+    buildTypes { debug { debuggable true } }
+}

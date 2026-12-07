@@ -26,14 +26,18 @@ typedef struct BgLayer {
 
 enum {
   kPpuXPixels = 256,
+#ifdef __ANDROID__
+  kPpuExtraLeftRight = 71, // 398 x 224, within 0.056% of 16:9
+#else
   kPpuExtraLeftRight = 0,
+#endif
 };
 
 typedef uint16_t PpuZbufType;
 
 typedef struct PpuPixelPrioBufs {
   // This holds the prio in the upper 8 bits and the color in the lower 8 bits.
-  PpuZbufType data[kPpuXPixels];
+  PpuZbufType data[kPpuXPixels + 2 * kPpuExtraLeftRight];
 } PpuPixelPrioBufs;
 
 enum {
